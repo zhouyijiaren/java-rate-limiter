@@ -1,224 +1,106 @@
 package com.example.ratelimiter;
 
+import com.example.ratelimiter.config.ConfigHttpServer;
+import com.example.ratelimiter.config.ConfigManager;
+import com.example.ratelimiter.config.RateLimiterConfig;
+import com.example.ratelimiter.config.RateLimiterType;
 import com.example.ratelimiter.embedded.EmbeddedDatabaseManager;
-import com.example.ratelimiter.inmemory.GuavaRateLimiter;
-import com.example.ratelimiter.redis.RedisTokenBucketRateLimiter;
-import com.example.ratelimiter.redis.RedisSlidingWindowRateLimiter;
-import com.example.ratelimiter.redis.RedissonRateLimiter;
-import com.example.ratelimiter.mysql.MySQLRateLimiter;
-import com.zaxxer.hikari.HikariDataSource;
-import org.redisson.api.RateIntervalUnit;
-import org.redisson.api.RedissonClient;
-import redis.clients.jedis.JedisPool;
 
 import java.io.IOException;
 import java.sql.SQLException;
 
 /**
- * Example class demonstrating usage of different rate limiter implementations.
+ * Example class demonstrating usage of the dynamically configurable rate limiter.
  */
 public class RateLimiterExample {
 
     public static void main(String[] args) {
+        ConfigHttpServer configServer = null;
         try {
-            // Start embedded databases
+            // Start embedded databases for the examples
             EmbeddedDatabaseManager.start();
-            
-            try {
-                // Example usage of each rate limiter
-                System.out.println("\n运行内存速率限制器示例...");
-                exampleGuavaRateLimiter();
-                
-                System.out.println("\n运行Redis令牌桶速率限制器示例...");
-                exampleRedisTokenBucketRateLimiter();
-                
-                System.out.println("\n运行Redis滑动窗口速率限制器示例...");
-                exampleRedisSlidingWindowRateLimiter();
-                
-                System.out.println("\n运行Redisson速率限制器示例...");
-                // exampleRedissonRateLimiter();
-                
-                System.out.println("\n运行H2数据库速率限制器示例...");
-                exampleH2RateLimiter();
-            } finally {
-                // Stop embedded databases
-                EmbeddedDatabaseManager.stop();
-            }
-        } catch (IOException | SQLException e) {
-            System.err.println("启动嵌入式数据库时出错: " + e.getMessage());
+
+            // Start the configuration server on port 8080
+            configServer = new ConfigHttpServer(8080);
+            configServer.start();
+
+            // Run the dynamic Guava rate limiter example
+            dynamicGuavaExample();
+
+        } catch (IOException | SQLException | InterruptedException e) {
+            System.err.println("An error occurred: " + e.getMessage());
             e.printStackTrace();
+        } finally {
+            // Stop the servers
+            if (configServer != null) {
+                configServer.stop();
+            }
+            EmbeddedDatabaseManager.stop();
         }
     }
 
     /**
-     * Example of using the in-memory Guava rate limiter.
+     * Demonstrates the dynamic configuration of a Guava-based rate limiter.
      */
-    private static void exampleGuavaRateLimiter() {
-        System.out.println("===== Guava内存速率限制器示例 =====");
+    private static void dynamicGuavaExample() throws InterruptedException {
+        System.out.println("\n===== Dynamic Guava Rate Limiter Example =====");
         
-        // Create a rate limiter with 5 permits per second, expiring after 10 minutes of inactivity
-        RateLimiter rateLimiter = new GuavaRateLimiter(5.0, 10);
+        // --- Initial Configuration ---
+        String limiterId = "guava-limiter-1";
+        RateLimiterConfig initialConfig = new RateLimiterConfig();
+        initialConfig.setType(RateLimiterType.GUAVA);
+        initialConfig.setPermitsPerSecond(2.0); // 2 permits per second
+        initialConfig.setExpirationTimeInMinutes(10L);
+
+        // Register the initial configuration
+        ConfigManager.getInstance().registerConfig(limiterId, initialConfig);
         
-        // Example user ID
-        String userId = "user123";
+        // Get the rate limiter from the factory
+        RateLimiter rateLimiter = RateLimiterFactory.getInstance().getOrCreate(limiterId);
+
+        System.out.println("\n--- Testing with initial configuration (2 permits/sec) ---");
+        runTestLoop(rateLimiter, "user-a", 5, 200);
+
+        // --- Dynamic Update ---
+        System.out.println("\n--- Dynamically updating configuration to 5 permits/sec ---");
+        System.out.println("You can also do this via curl:");
+        System.out.println("curl -X POST http://localhost:8080/config/" + limiterId + " -d '{\"permitsPerSecond\":5.0}'");
         
-        // Try to acquire permits
-        for (int i = 0; i < 10; i++) {
-            boolean allowed = rateLimiter.isAllowed(userId);
-            System.out.println("请求 " + (i + 1) + " 是否允许: " + allowed);
-            
-            // Add a small delay between requests
-            try {
-                Thread.sleep(100);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
+        RateLimiterConfig updatedConfig = new RateLimiterConfig();
+        updatedConfig.setType(RateLimiterType.GUAVA);
+        updatedConfig.setPermitsPerSecond(5.0); // 5 permits per second
+        updatedConfig.setExpirationTimeInMinutes(10L);
+
+        // Simulate an API call by updating the config manager
+        ConfigManager.getInstance().updateConfig(limiterId, updatedConfig);
         
-        // Reset the rate limiter for this user
-        rateLimiter.reset(userId);
-        System.out.println("已重置用户速率限制: " + userId);
+        // Give the listener a moment to process (in a real app, this might be async)
+        Thread.sleep(100);
+
+        System.out.println("\n--- Testing with updated configuration (5 permits/sec) ---");
+        runTestLoop(rateLimiter, "user-b", 10, 200);
         
-        // Try again after reset
-        boolean allowed = rateLimiter.isAllowed(userId);
-        System.out.println("重置后的请求是否允许: " + allowed);
+        System.out.println("\nExample finished.");
     }
 
     /**
-     * Example of using the Redis Token Bucket rate limiter.
+     * Helper method to run a loop of requests against a rate limiter.
+     *
+     * @param rateLimiter The rate limiter to test
+     * @param userId The user ID to test with
+     * @param requests The number of requests to make
+     * @param delayMs The delay between requests in milliseconds
      */
-    private static void exampleRedisTokenBucketRateLimiter() {
-        System.out.println("===== Redis令牌桶速率限制器示例 =====");
-        
-        // Get the Jedis pool from the embedded database manager
-        JedisPool jedisPool = EmbeddedDatabaseManager.getJedisPool();
-        
-        // Create a rate limiter with 10 tokens capacity, refilling at 1 token per second
-        RateLimiter rateLimiter = new RedisTokenBucketRateLimiter(
-            jedisPool, 10, 1, "ratelimiter:token", 3600);
-        
-        // Example user ID
-        String userId = "user123";
-        
-        // Try to acquire permits
-        for (int i = 0; i < 15; i++) {
+    private static void runTestLoop(RateLimiter rateLimiter, String userId, int requests, int delayMs) throws InterruptedException {
+        int allowedCount = 0;
+        for (int i = 0; i < requests; i++) {
             boolean allowed = rateLimiter.isAllowed(userId);
-            System.out.println("请求 " + (i + 1) + " 是否允许: " + allowed);
-            
-            // Add a small delay between requests
-            try {
-                Thread.sleep(200);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
+            if (allowed) {
+                allowedCount++;
             }
+            System.out.println("Request " + (i + 1) + " for " + userId + ": " + (allowed ? "Allowed" : "Denied"));
+            Thread.sleep(delayMs);
         }
-        
-        // Reset the rate limiter for this user
-        rateLimiter.reset(userId);
-        System.out.println("已重置用户速率限制: " + userId);
-    }
-
-    /**
-     * Example of using the Redis Sliding Window rate limiter.
-     */
-    private static void exampleRedisSlidingWindowRateLimiter() {
-        System.out.println("===== Redis滑动窗口速率限制器示例 =====");
-        
-        // Get the Jedis pool from the embedded database manager
-        JedisPool jedisPool = EmbeddedDatabaseManager.getJedisPool();
-        
-        // Create a rate limiter with 5 requests per 10-second window
-        RateLimiter rateLimiter = new RedisSlidingWindowRateLimiter(
-            jedisPool, 5, 10, "ratelimiter:sliding");
-        
-        // Example user ID
-        String userId = "user123";
-        
-        // Try to acquire permits
-        for (int i = 0; i < 8; i++) {
-            boolean allowed = rateLimiter.isAllowed(userId);
-            System.out.println("请求 " + (i + 1) + " 是否允许: " + allowed);
-            
-            // Add a small delay between requests
-            try {
-                Thread.sleep(500);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        
-        // Reset the rate limiter for this user
-        rateLimiter.reset(userId);
-        System.out.println("已重置用户速率限制: " + userId);
-    }
-
-    /**
-     * Example of using the Redisson rate limiter.
-     */
-    private static void exampleRedissonRateLimiter() {
-        System.out.println("===== Redisson速率限制器示例 =====");
-        
-        // Get the Redisson client from the embedded database manager
-        RedissonClient redissonClient = EmbeddedDatabaseManager.getRedissonClient();
-        
-        // Create a rate limiter with 10 permits per minute
-        RateLimiter rateLimiter = new RedissonRateLimiter(
-            redissonClient, 10, 1, RateIntervalUnit.MINUTES, "ratelimiter:redisson");
-        
-        // Example user ID
-        String userId = "user123";
-        
-        // Try to acquire permits
-        for (int i = 0; i < 15; i++) {
-            boolean allowed = rateLimiter.isAllowed(userId);
-            System.out.println("请求 " + (i + 1) + " 是否允许: " + allowed);
-            
-            // Add a small delay between requests
-            try {
-                Thread.sleep(100);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        
-        // Reset the rate limiter for this user
-        rateLimiter.reset(userId);
-        System.out.println("已重置用户速率限制: " + userId);
-    }
-
-
-
-    /**
-     * Example of using the H2 database rate limiter.
-     */
-    private static void exampleH2RateLimiter() {
-        System.out.println("===== H2数据库速率限制器示例 =====");
-        
-        // Get the H2 data source from the embedded database manager
-        HikariDataSource dataSource = EmbeddedDatabaseManager.getH2DataSource();
-        
-        // Create a rate limiter with 10 requests per 60-second window
-        RateLimiter rateLimiter = new MySQLRateLimiter(
-            dataSource, "rate_limits", 10, 60);
-        
-        // Example user ID
-        String userId = "user123";
-        
-        // Try to acquire permits
-        for (int i = 0; i < 15; i++) {
-            boolean allowed = rateLimiter.isAllowed(userId);
-            System.out.println("请求 " + (i + 1) + " 是否允许: " + allowed);
-            
-            // Add a small delay between requests
-            try {
-                Thread.sleep(100);
-            } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-            }
-        }
-        
-        // Reset the rate limiter for this user
-        rateLimiter.reset(userId);
-        System.out.println("已重置用户速率限制: " + userId);
+        System.out.println("Result: " + allowedCount + " out of " + requests + " requests were allowed.");
     }
 }

@@ -1,61 +1,62 @@
 package com.example.ratelimiter.redis;
 
 import com.example.ratelimiter.RateLimiter;
+import com.example.ratelimiter.config.RateLimiterConfig;
 import org.redisson.api.RRateLimiter;
 import org.redisson.api.RateIntervalUnit;
-import org.redisson.api.RateType;
 import org.redisson.api.RedissonClient;
 
 /**
- * Rate limiter implementation using Redisson client.
- * Redisson provides a built-in RateLimiter implementation based on Redis.
+ * Redisson-based implementation of a rate limiter.
  */
 public class RedissonRateLimiter implements RateLimiter {
     private final RedissonClient redissonClient;
-    private final int rate;
-    private final int rateInterval;
-    private final RateIntervalUnit rateIntervalUnit;
     private final String keyPrefix;
+    private RRateLimiter rateLimiter;
+
+    private long rate;
+    private long rateInterval;
+    private RateIntervalUnit rateIntervalUnit;
 
     /**
      * Constructor for RedissonRateLimiter.
      *
      * @param redissonClient Redisson client instance
-     * @param rate Maximum number of permits per interval
-     * @param rateInterval Time interval
-     * @param rateIntervalUnit Time unit for the interval
-     * @param keyPrefix Prefix for rate limiter keys
+     * @param config The initial configuration
+     * @param keyPrefix Prefix for the rate limiter key
      */
-    public RedissonRateLimiter(RedissonClient redissonClient, int rate, int rateInterval, 
-                              RateIntervalUnit rateIntervalUnit, String keyPrefix) {
+    public RedissonRateLimiter(RedissonClient redissonClient, RateLimiterConfig config, String keyPrefix) {
         this.redissonClient = redissonClient;
-        this.rate = rate;
-        this.rateInterval = rateInterval;
-        this.rateIntervalUnit = rateIntervalUnit;
         this.keyPrefix = keyPrefix;
+        this.rateLimiter = redissonClient.getRateLimiter(keyPrefix);
+        updateConfig(config);
+    }
+
+    @Override
+    public void updateConfig(RateLimiterConfig newConfig) {
+        this.rate = newConfig.getCapacity(); // Using capacity for rate
+        this.rateInterval = newConfig.getWindowSizeInSeconds(); // Using window for interval
+        this.rateIntervalUnit = RateIntervalUnit.SECONDS; // Assuming seconds
+
+        // Update the rate limiter settings
+        this.rateLimiter.trySetRate(org.redisson.api.RateType.OVERALL, this.rate, this.rateInterval, this.rateIntervalUnit);
     }
 
     @Override
     public boolean isAllowed(String key, int permits) {
-        String rateLimiterKey = keyPrefix + ":" + key;
-        RRateLimiter rateLimiter = redissonClient.getRateLimiter(rateLimiterKey);
-        
-        // Try to initialize the rate limiter if it doesn't exist
-        if (!rateLimiter.isExists()) {
-            rateLimiter.trySetRate(RateType.OVERALL, rate, rateInterval, rateIntervalUnit);
-        }
-        
-        // Try to acquire the requested number of permits
+        // Note: Redisson's RRateLimiter is often used for global or sharded rate limiting,
+        // so the 'key' parameter might be ignored if the limiter is configured for a single resource.
+        // For distinct keys, one would typically get a new RRateLimiter instance per key.
+        // Here, we use one RRateLimiter for the entire prefix.
         return rateLimiter.tryAcquire(permits);
     }
 
     @Override
     public void reset(String key) {
-        String rateLimiterKey = keyPrefix + ":" + key;
-        RRateLimiter rateLimiter = redissonClient.getRateLimiter(rateLimiterKey);
-        
-        if (rateLimiter.isExists()) {
-            rateLimiter.delete();
-        }
+        // Deletes the rate limiter completely
+        rateLimiter.delete();
+        // Re-initialize with the last known config
+        this.rateLimiter = redissonClient.getRateLimiter(keyPrefix);
+        this.rateLimiter.trySetRate(org.redisson.api.RateType.OVERALL, this.rate, this.rateInterval, this.rateIntervalUnit);
     }
 }

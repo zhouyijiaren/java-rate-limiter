@@ -1,6 +1,7 @@
 package com.example.ratelimiter.mysql;
 
 import com.example.ratelimiter.RateLimiter;
+import com.example.ratelimiter.config.RateLimiterConfig;
 import com.zaxxer.hikari.HikariDataSource;
 
 import java.sql.Connection;
@@ -16,24 +17,22 @@ import java.time.Instant;
 public class MySQLRateLimiter implements RateLimiter {
     private final HikariDataSource dataSource;
     private final String tableName;
-    private final int maxRequests;
-    private final int windowSizeInSeconds;
     private boolean tableInitialized = false;
+
+    private int maxRequests;
+    private int windowSizeInSeconds;
 
     /**
      * Constructor for MySQLRateLimiter.
      *
      * @param dataSource HikariCP data source for database connections
      * @param tableName Table name for rate limiter data
-     * @param maxRequests Maximum number of requests allowed in the window
-     * @param windowSizeInSeconds Size of the time window in seconds
+     * @param config The initial configuration
      */
-    public MySQLRateLimiter(HikariDataSource dataSource, String tableName, 
-                           int maxRequests, int windowSizeInSeconds) {
+    public MySQLRateLimiter(HikariDataSource dataSource, String tableName, RateLimiterConfig config) {
         this.dataSource = dataSource;
         this.tableName = tableName;
-        this.maxRequests = maxRequests;
-        this.windowSizeInSeconds = windowSizeInSeconds;
+        updateConfig(config);
         initializeTable();
     }
 
@@ -48,7 +47,6 @@ public class MySQLRateLimiter implements RateLimiter {
         try (Connection conn = dataSource.getConnection();
              Statement stmt = conn.createStatement()) {
             
-            // Create table if it doesn't exist
             String createTableSQL = String.format(
                 "CREATE TABLE IF NOT EXISTS %s (" +
                 "id VARCHAR(255) PRIMARY KEY, " +
@@ -61,17 +59,14 @@ public class MySQLRateLimiter implements RateLimiter {
             
             stmt.execute(createTableSQL);
             
-            // Create an event to periodically clean up expired records
             stmt.execute("SET GLOBAL event_scheduler = ON");
             
-            // Drop the event if it exists
             try {
                 stmt.execute(String.format("DROP EVENT IF EXISTS %s_cleanup", tableName));
             } catch (SQLException e) {
-                // Ignore if the event doesn't exist
+                // Ignore if event doesn't exist
             }
             
-            // Create a new cleanup event
             String createEventSQL = String.format(
                 "CREATE EVENT %s_cleanup " +
                 "ON SCHEDULE EVERY 1 HOUR " +
@@ -88,19 +83,23 @@ public class MySQLRateLimiter implements RateLimiter {
     }
 
     @Override
+    public void updateConfig(RateLimiterConfig newConfig) {
+        this.maxRequests = newConfig.getCapacity().intValue();
+        this.windowSizeInSeconds = newConfig.getWindowSizeInSeconds().intValue();
+    }
+
+    @Override
     public boolean isAllowed(String key, int permits) {
         long currentTimeSeconds = Instant.now().getEpochSecond();
         long windowStartSeconds = currentTimeSeconds - (currentTimeSeconds % windowSizeInSeconds);
         long windowEndSeconds = windowStartSeconds + windowSizeInSeconds;
         
-        // Create a unique ID for this window and key
         String windowId = key + ":" + windowStartSeconds;
         
         try (Connection conn = dataSource.getConnection()) {
             conn.setAutoCommit(false);
             
             try {
-                // Try to insert a new record for this window
                 String upsertSQL = String.format(
                     "INSERT INTO %s (id, key_name, window_start, count, expire_at) " +
                     "VALUES (?, ?, ?, ?, FROM_UNIXTIME(?)) " +
@@ -117,7 +116,6 @@ public class MySQLRateLimiter implements RateLimiter {
                     pstmt.executeUpdate();
                 }
                 
-                // Check if the rate limit has been exceeded
                 String selectSQL = String.format(
                     "SELECT count FROM %s WHERE id = ?", 
                     tableName);
@@ -129,7 +127,6 @@ public class MySQLRateLimiter implements RateLimiter {
                             int count = rs.getInt("count");
                             boolean allowed = count <= maxRequests;
                             
-                            // If not allowed, rollback the increment
                             if (!allowed) {
                                 conn.rollback();
                             } else {
@@ -141,7 +138,6 @@ public class MySQLRateLimiter implements RateLimiter {
                     }
                 }
                 
-                // Should not reach here
                 conn.rollback();
                 return false;
             } catch (SQLException e) {
@@ -160,7 +156,6 @@ public class MySQLRateLimiter implements RateLimiter {
         long currentTimeSeconds = Instant.now().getEpochSecond();
         long windowStartSeconds = currentTimeSeconds - (currentTimeSeconds % windowSizeInSeconds);
         
-        // Create a unique ID for this window and key
         String windowId = key + ":" + windowStartSeconds;
         
         try (Connection conn = dataSource.getConnection();

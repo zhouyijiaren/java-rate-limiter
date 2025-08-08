@@ -1,5 +1,7 @@
 package com.example.ratelimiter;
 
+import com.example.ratelimiter.config.RateLimiterConfig;
+
 /**
  * Interface for rate limiter implementations.
  * This interface defines the contract for different rate limiter implementations
@@ -7,6 +9,13 @@ package com.example.ratelimiter;
  */
 public interface RateLimiter {
     
+    /**
+     * Updates the configuration of the rate limiter.
+     *
+     * @param newConfig The new configuration to apply
+     */
+    void updateConfig(RateLimiterConfig newConfig);
+
     /**
      * Checks if a request is allowed based on the rate limiting rules.
      * 

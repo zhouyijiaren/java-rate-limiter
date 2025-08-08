@@ -1,8 +1,10 @@
 package com.example.ratelimiter.inmemory;
 
 import com.example.ratelimiter.RateLimiter;
+import com.example.ratelimiter.config.RateLimiterConfig;
 import com.google.common.cache.Cache;
 import com.google.common.cache.CacheBuilder;
+
 import java.util.concurrent.TimeUnit;
 
 /**
@@ -10,20 +12,27 @@ import java.util.concurrent.TimeUnit;
  * Note: This implementation is suitable for single-node applications only.
  */
 public class GuavaRateLimiter implements RateLimiter {
-    private final double permitsPerSecond;
+    private double permitsPerSecond;
     private final Cache<String, com.google.common.util.concurrent.RateLimiter> limiters;
 
     /**
      * Constructor for GuavaRateLimiter.
      *
-     * @param permitsPerSecond Maximum number of permits per second
-     * @param expirationTimeInMinutes Time after which unused rate limiters are removed from cache
+     * @param config The initial configuration for the rate limiter.
      */
-    public GuavaRateLimiter(double permitsPerSecond, long expirationTimeInMinutes) {
-        this.permitsPerSecond = permitsPerSecond;
+    public GuavaRateLimiter(RateLimiterConfig config) {
+        this.permitsPerSecond = config.getPermitsPerSecond();
         this.limiters = CacheBuilder.newBuilder()
-                .expireAfterAccess(expirationTimeInMinutes, TimeUnit.MINUTES)
+                .expireAfterAccess(config.getExpirationTimeInMinutes(), TimeUnit.MINUTES)
                 .build();
+    }
+
+    @Override
+    public void updateConfig(RateLimiterConfig newConfig) {
+        this.permitsPerSecond = newConfig.getPermitsPerSecond();
+
+        // Update the rate for all existing limiters in the cache
+        limiters.asMap().forEach((key, limiter) -> limiter.setRate(this.permitsPerSecond));
     }
 
     @Override
