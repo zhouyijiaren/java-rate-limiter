@@ -1,83 +1,69 @@
 package com.example.ratelimiter.redis;
 
 import com.example.ratelimiter.RateLimiter;
+import com.example.ratelimiter.config.RateLimiterConfig;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
+import redis.clients.jedis.Pipeline;
+import redis.clients.jedis.Response;
 
 import java.time.Instant;
 
 /**
  * Redis-based implementation of the Sliding Window rate limiting algorithm.
- * Uses Redis sorted sets to track requests within a time window.
  */
 public class RedisSlidingWindowRateLimiter implements RateLimiter {
     private final JedisPool jedisPool;
-    private final int maxRequests;
-    private final int windowSizeInSeconds;
     private final String keyPrefix;
+
+    private long maxRequests;
+    private long windowSizeInSeconds;
 
     /**
      * Constructor for RedisSlidingWindowRateLimiter.
      *
      * @param jedisPool Redis connection pool
-     * @param maxRequests Maximum number of requests allowed in the window
-     * @param windowSizeInSeconds Size of the sliding window in seconds
+     * @param config The initial configuration
      * @param keyPrefix Prefix for Redis keys to avoid collisions
      */
-    public RedisSlidingWindowRateLimiter(JedisPool jedisPool, int maxRequests, 
-                                         int windowSizeInSeconds, String keyPrefix) {
+    public RedisSlidingWindowRateLimiter(JedisPool jedisPool, RateLimiterConfig config, String keyPrefix) {
         this.jedisPool = jedisPool;
-        this.maxRequests = maxRequests;
-        this.windowSizeInSeconds = windowSizeInSeconds;
         this.keyPrefix = keyPrefix;
+        updateConfig(config);
+    }
+
+    @Override
+    public void updateConfig(RateLimiterConfig newConfig) {
+        this.maxRequests = newConfig.getCapacity(); // Using capacity for max requests
+        this.windowSizeInSeconds = newConfig.getWindowSizeInSeconds();
     }
 
     @Override
     public boolean isAllowed(String key, int permits) {
         String redisKey = keyPrefix + ":" + key;
         long currentTimeMillis = Instant.now().toEpochMilli();
-        long windowStartMillis = currentTimeMillis - (windowSizeInSeconds * 1000);
         
         try (Jedis jedis = jedisPool.getResource()) {
-            // Use a Lua script to ensure atomicity
-            String luaScript = 
-                "local key = KEYS[1] " +
-                "local window_start_millis = tonumber(ARGV[1]) " +
-                "local current_time_millis = tonumber(ARGV[2]) " +
-                "local max_requests = tonumber(ARGV[3]) " +
-                "local permits = tonumber(ARGV[4]) " +
-                "local window_size_seconds = tonumber(ARGV[5]) " +
-                
-                // Remove old entries outside the current window
-                "redis.call('ZREMRANGEBYSCORE', key, 0, window_start_millis) " +
-                
-                // Count current requests in the window
-                "local current_requests = redis.call('ZCARD', key) " +
-                
-                "local allowed = 0 " +
-                "if (current_requests + permits) <= max_requests then " +
-                "    for i = 1, permits do " +
-                "        redis.call('ZADD', key, current_time_millis + i, current_time_millis .. '-' .. i) " +
-                "    end " +
-                "    allowed = 1 " +
-                "end " +
-                
-                // Set expiry on the key to save memory
-                "redis.call('EXPIRE', key, window_size_seconds) " +
-                "return allowed";
+            Pipeline pipeline = jedis.pipelined();
+
+            // Remove timestamps outside the window
+            long windowStartMillis = currentTimeMillis - (windowSizeInSeconds * 1000);
+            pipeline.zremrangeByScore(redisKey, 0, windowStartMillis);
+
+            // Add the new request timestamp
+            pipeline.zadd(redisKey, currentTimeMillis, String.valueOf(currentTimeMillis));
+
+            // Get the current count of requests in the window
+            Response<Long> count = pipeline.zcard(redisKey);
+
+            // Set an expiration for the key to avoid memory leaks
+            pipeline.expire(redisKey, (int) windowSizeInSeconds);
             
-            Object result = jedis.eval(
-                luaScript,
-                1, // number of keys
-                redisKey, // key
-                String.valueOf(windowStartMillis),
-                String.valueOf(currentTimeMillis),
-                String.valueOf(maxRequests),
-                String.valueOf(permits),
-                String.valueOf(windowSizeInSeconds) // arguments
-            );
+            // Execute the pipeline
+            pipeline.sync();
             
-            return ((Long) result) == 1;
+            // Check if the count exceeds the max requests
+            return count.get() <= maxRequests;
         }
     }
 

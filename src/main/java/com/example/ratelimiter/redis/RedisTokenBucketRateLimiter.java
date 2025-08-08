@@ -1,9 +1,9 @@
 package com.example.ratelimiter.redis;
 
 import com.example.ratelimiter.RateLimiter;
+import com.example.ratelimiter.config.RateLimiterConfig;
 import redis.clients.jedis.Jedis;
 import redis.clients.jedis.JedisPool;
-import redis.clients.jedis.params.SetParams;
 
 import java.time.Instant;
 
@@ -13,29 +13,34 @@ import java.time.Instant;
  */
 public class RedisTokenBucketRateLimiter implements RateLimiter {
     private final JedisPool jedisPool;
-    private final int capacity;
-    private final int refillRate;  // tokens per second
-    private final int refillTimeInSeconds;
     private final String keyPrefix;
     private final int expiryTimeInSeconds;
+    private final int refillTimeInSeconds;
+
+    private long capacity;
+    private long refillRate;  // tokens per second
 
     /**
      * Constructor for RedisTokenBucketRateLimiter.
      *
      * @param jedisPool Redis connection pool
-     * @param capacity Maximum number of tokens in the bucket
-     * @param refillRate Rate at which tokens are refilled (tokens per second)
+     * @param config The initial configuration
      * @param keyPrefix Prefix for Redis keys to avoid collisions
      * @param expiryTimeInSeconds TTL for Redis keys to avoid memory leaks
      */
-    public RedisTokenBucketRateLimiter(JedisPool jedisPool, int capacity, int refillRate, 
+    public RedisTokenBucketRateLimiter(JedisPool jedisPool, RateLimiterConfig config,
                                        String keyPrefix, int expiryTimeInSeconds) {
         this.jedisPool = jedisPool;
-        this.capacity = capacity;
-        this.refillRate = refillRate;
-        this.refillTimeInSeconds = 1; // 1 second per refill cycle
         this.keyPrefix = keyPrefix;
         this.expiryTimeInSeconds = expiryTimeInSeconds;
+        this.refillTimeInSeconds = 1; // 1 second per refill cycle
+        updateConfig(config);
+    }
+
+    @Override
+    public void updateConfig(RateLimiterConfig newConfig) {
+        this.capacity = newConfig.getCapacity();
+        this.refillRate = newConfig.getRefillRate();
     }
 
     @Override
@@ -88,12 +93,12 @@ public class RedisTokenBucketRateLimiter implements RateLimiter {
                 luaScript,
                 2, // number of keys
                 bucketKey, timestampKey, // keys
-                String.valueOf(capacity),
+                String.valueOf(this.capacity),
                 String.valueOf(permits),
-                String.valueOf(refillRate),
-                String.valueOf(refillTimeInSeconds),
+                String.valueOf(this.refillRate),
+                String.valueOf(this.refillTimeInSeconds),
                 String.valueOf(currentTimeSeconds),
-                String.valueOf(expiryTimeInSeconds) // arguments
+                String.valueOf(this.expiryTimeInSeconds) // arguments
             );
             
             return ((Long) result) == 1;
